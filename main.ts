@@ -1,5 +1,6 @@
 // Nonogram solver — exact line solving (dynamic programming) iterated to a
-// fixed point, plus deterministic backtracking search with propagation.
+// fixed point, exact single-cell probing, belief-propagation decimation
+// with probe verification, and deterministic backtracking search.
 //
 // Approach (original work):
 //  * Each row/column is solved exactly with a forward/backward DP over its
@@ -8,6 +9,14 @@
 //    count of each line's completions is kept alongside.
 //  * Lines are re-solved only when a crossing line changed one of their
 //    cells (dirty queue), until no line changes any more.
+//  * Exact probing: try a cell both ways with full propagation; if one
+//    way contradicts, the other is forced. This also detects a poisoned
+//    state (both ways contradict), which is how a wrong decimation pin
+//    is caught: belief propagation can be confidently wrong, and a
+//    poisoned decimation snapshot is skipped in favour of an earlier one.
+//  * Decimation runs under two belief-propagation configs (12 and 40
+//    iterations); each round's snapshot is probe-verified before the
+//    exact DFS is attempted on it, latest snapshot first.
 //  * If cells are still unknown, branch: pick the undecided line with the
 //    fewest completions. When it has few completions (<= 32) branch over
 //    whole-line placements; otherwise branch on the single cell whose
@@ -510,6 +519,10 @@ class Solver {
     this.colClues = colClues;
     this.nodeLimit = nodeLimit;
     this.nodes = 0;
+    this.nodeLimit = nodeLimit;
+    // Per-attempt node cap, set by searchTop before each top-level
+    // search; Infinity when no attempt is running.
+    this.attemptLimit = Infinity;
     this.aborted = false;
     const maxN = Math.max(width, height);
     let maxK = 0;
@@ -537,6 +550,10 @@ class Solver {
 
   // Reset to a fresh grid (a copy) with empty trail/queue/caches, so the
   // solver can be reused for another attempt on the same puzzle.
+  // NOTE: this.nodes is deliberately NOT cleared: it is the puzzle-wide
+  // work budget shared by every search attempt, so a failed attempt
+  // spends budget the later attempts cannot re-spend. (Scratch solvers
+  // never search, so their counters stay 0.)
   reset(grid) {
     this.grid = grid.slice();
     this.trailLen = 0;
@@ -545,7 +562,6 @@ class Solver {
     this.dirtyC.fill(0);
     this.ver.fill(0);
     this.cntVer.fill(-1);
-    this.nodes = 0;
     this.aborted = false;
     this.solution = null;
     this.beliefs = null;
@@ -687,6 +703,56 @@ class Solver {
     return true;
   }
 
+  // Single-cell probing (exact): for each unknown cell, try both values
+  // in a scratch solver with full propagation. If one value contradicts,
+  // pin the other here and re-propagate. Sweeps repeat to a fixed point.
+  // `budget` counts trials (a deterministic work bound). Returns the
+  // number of pins made, or -1 if this grid itself contradicts — which
+  // can only happen when the grid was already unsatisfiable (e.g. it
+  // contains a wrong belief-propagation pin): every pin made before
+  // the -1 is sound relative to a satisfiable grid, so a -1 proves the
+  // input grid was poisoned and the caller must discard this state.
+  // On a -1 the solver is left mid-sweep; the caller must reset it.
+  probe(scratch, budget) {
+    let pins = 0;
+    let trials = 0;
+    let changed = true;
+    while (changed && trials < budget) {
+      changed = false;
+      for (let idx = 0; idx < this.grid.length; idx++) {
+        if (trials >= budget) break;
+        if (this.grid[idx] !== UNKNOWN) continue;
+        const r = Math.floor(idx / this.W);
+        const c = idx - r * this.W;
+        let contraF = false;
+        let contraE = false;
+        scratch.reset(this.grid);
+        scratch.setCell(r, c, FILLED);
+        scratch.markRow(r);
+        scratch.markCol(c);
+        trials++;
+        if (!scratch.propagate()) contraF = true;
+        if (!contraF) {
+          scratch.reset(this.grid);
+          scratch.setCell(r, c, EMPTY);
+          scratch.markRow(r);
+          scratch.markCol(c);
+          trials++;
+          if (!scratch.propagate()) contraE = true;
+        }
+        if (contraF && contraE) return -1;
+        if (contraF || contraE) {
+          const v = contraF ? EMPTY : FILLED;
+          this.setCell(r, c, v);
+          if (!this.propagate()) return -1;
+          pins++;
+          changed = true;
+        }
+      }
+    }
+    return pins;
+  }
+
   isComplete() {
     const g = this.grid;
     for (let i = 0; i < g.length; i++) if (g[i] === UNKNOWN) return false;
@@ -723,9 +789,16 @@ class Solver {
     }
   }
 
+  // Top-level search entry: cap this attempt at `budget` nodes on top of
+  // the puzzle-wide node budget. Returns true when a solution was found.
+  searchTop(budget) {
+    this.attemptLimit = this.nodes + budget;
+    return this.search();
+  }
+
   search() {
     this.nodes++;
-    if (this.nodes > this.nodeLimit) {
+    if (this.nodes > this.nodeLimit || this.nodes > this.attemptLimit) {
       this.aborted = true;
       return false;
     }
@@ -842,42 +915,19 @@ class Solver {
     return false;
   }
 
-  // Solve the puzzle.
-  //  1. Exact propagation to a fixed point.
-  //  2. If only a few cells are left, the exact DFS finishes it.
-  //  3. Otherwise BP decimation: run belief propagation, pin the cells it
-  //     is very sure about (>= 0.99 / <= 0.01), re-propagate exactly, and
-  //     repeat. Each round sharpens the beliefs and shrinks the unknown
-  //     residual; a pin that contradicts the clues is dropped safely
-  //     (the round is abandoned and the previous pins are kept).
-  //  4. Exact DFS on the decimated residual.
-  //  5. Row-constructor fallback (BP-guided) if everything else fails.
-  // Returns the solution grid, or the best-effort propagated grid.
-  solve() {
-    for (let r = 0; r < this.H; r++) this.markRow(r);
-    for (let c = 0; c < this.W; c++) this.markCol(c);
-    if (!this.propagate()) return this.grid;
-    if (this.isComplete()) {
-      this.solution = this.grid.slice();
-      return this.solution;
-    }
-    const pins = this.grid.slice();
-    let unk = 0;
-    for (let i = 0; i < pins.length; i++) if (pins[i] === UNKNOWN) unk++;
-    if (unk <= 60) {
-      const ok = this.search();
-      if (ok && this.solution) return this.solution;
-      this.reset(pins);
-    }
-    let curPins = pins;
-    let beliefs = null;
-    // Belief thresholds to try, most aggressive first. On some puzzles
-    // the 0.99 beliefs contain a wrong cell (pinning them contradicts the
-    // clues); the ladder then falls back to a stricter threshold whose
-    // pins are safe, instead of abandoning decimation for the round.
+  // Belief-propagation decimation from `pins` (a sound grid) with
+  // `iters` BP iterations per round. Returns one snapshot grid per
+  // accepted round, latest last. A snapshot is only a candidate: BP
+  // pins are heuristic and a round can pin a wrong cell without any
+  // line contradicting, so the caller must probe-verify a snapshot
+  // before searching it. Sets this.solution when decimation alone
+  // completes the puzzle.
+  decimate(pins, iters) {
+    const snaps = [];
+    let curPins = pins.slice();
     const LADDER = [0.99, 0.999, 0.9999, 0.99999];
     for (let round = 0; round < 10; round++) {
-      beliefs = computeBeliefs(this.W, this.H, this.rowClues, this.colClues, curPins, 12);
+      const beliefs = computeBeliefs(this.W, this.H, this.rowClues, this.colClues, curPins, iters);
       let accepted = false;
       for (let t = 0; t < LADDER.length; t++) {
         const thr = LADDER[t];
@@ -899,20 +949,95 @@ class Solver {
         accepted = true;
         if (s.isComplete()) {
           this.solution = curPins;
-          return this.solution;
+          snaps.push(curPins.slice());
+          return snaps;
         }
         break;
       }
       if (!accepted) break;
+      snaps.push(curPins.slice());
     }
-    this.reset(curPins);
+    return snaps;
+  }
+
+  // Number of unknown cells in the current grid.
+  unknownCount() {
+    let u = 0;
+    for (let i = 0; i < this.grid.length; i++) if (this.grid[i] === UNKNOWN) u++;
+    return u;
+  }
+
+  // Solve the puzzle.
+  //  1. Exact propagation to a fixed point.
+  //  2. If only a few cells are left, the exact DFS finishes it.
+  //  3. BP decimation under two configs (12 and 40 BP iterations —
+  //     sharper beliefs pin far more cells but are also more often
+  //     confidently wrong), each walked back from its latest snapshot:
+  //     a snapshot is probe-verified first, and a probe contradiction
+  //     proves it poisoned, so it is skipped and an earlier snapshot
+  //     (predating the wrong pin) is tried instead. The DFS is only
+  //     attempted on a verified snapshot with a small residual.
+  //     Snapshots too large for the DFS are skipped unverified: probing
+  //     cannot shrink them enough to matter.
+  //  4. Fallbacks: DFS on the propagated grid without BP guidance,
+  //     then the row constructor. Best-effort grid if all else fails.
+  // All work is budgeted by counts (probe trials, DFS nodes), never by
+  // wall time, so runs are deterministic. Returns the solution grid,
+  // or the best-effort propagated grid.
+  solve() {
     for (let r = 0; r < this.H; r++) this.markRow(r);
     for (let c = 0; c < this.W; c++) this.markCol(c);
-    // Guide the DFS with the latest BP beliefs for this residual.
-    if (beliefs) this.beliefs = beliefs;
-    const ok = this.search();
-    if (ok && this.solution) return this.solution;
-    const ctor = new RowConstructor(this.W, this.H, this.rowClues, this.colClues, curPins, ctorLevelBudget(this.W, this.H), beliefs);
+    if (!this.propagate()) return this.grid;
+    if (this.isComplete()) {
+      this.solution = this.grid.slice();
+      return this.solution;
+    }
+    const pins = this.grid.slice();
+    const unk = this.unknownCount();
+    if (unk <= 60) {
+      const ok = this.searchTop(SEARCH_NODES_PER_ATTEMPT);
+      if (ok && this.solution) return this.solution;
+      this.reset(pins);
+    }
+    // One scratch solver, reused for every probe call on this puzzle.
+    const scratch = new Solver(this.W, this.H, this.rowClues, this.colClues, this.nodeLimit);
+    const CONFIGS = [12, 40];
+    for (let ci = 0; ci < CONFIGS.length; ci++) {
+      const snaps = this.decimate(pins, CONFIGS[ci]);
+      if (this.solution) return this.solution;
+      for (let si = snaps.length - 1; si >= 0; si--) {
+        this.reset(snaps[si]);
+        for (let r = 0; r < this.H; r++) this.markRow(r);
+        for (let c = 0; c < this.W; c++) this.markCol(c);
+        if (!this.propagate()) continue;
+        if (this.unknownCount() > VERIFY_MAX_UNKNOWN) continue;
+        const v = this.probe(scratch, VERIFY_PROBE_TRIALS);
+        if (v < 0) continue; // poisoned snapshot: skip it
+        if (this.isComplete()) {
+          this.solution = this.grid.slice();
+          return this.solution;
+        }
+        if (this.unknownCount() > DFS_MAX_UNKNOWN) continue;
+        const beliefs = computeBeliefs(this.W, this.H, this.rowClues, this.colClues, this.grid, 12);
+        this.beliefs = beliefs;
+        const ok = this.searchTop(SEARCH_NODES_PER_ATTEMPT);
+        this.beliefs = null;
+        if (ok && this.solution) return this.solution;
+        // Otherwise keep walking back to earlier snapshots.
+      }
+    }
+    // Fallbacks on the propagated grid: DFS without BP guidance,
+    // then the row constructor.
+    this.reset(pins);
+    for (let r = 0; r < this.H; r++) this.markRow(r);
+    for (let c = 0; c < this.W; c++) this.markCol(c);
+    if (!this.propagate()) return pins;
+    if (this.unknownCount() <= DFS_MAX_UNKNOWN) {
+      this.beliefs = null;
+      const ok = this.searchTop(SEARCH_NODES_PER_ATTEMPT);
+      if (ok && this.solution) return this.solution;
+    }
+    const ctor = new RowConstructor(this.W, this.H, this.rowClues, this.colClues, pins, ctorLevelBudget(this.W, this.H), null);
     if (ctor.solve() && ctor.solution) return ctor.solution;
     return pins;
   }
@@ -1354,14 +1479,26 @@ class RowConstructor {
   }
 }
 
-// Node budget per puzzle, scaled by size: larger grids get more nodes.
-// This is a work budget, not a wall-clock budget, so runs are identical.
-// The DFS node budget. Decimation leaves a small residual on solvable
-// puzzles (tens of nodes suffice), so a large budget only lets a hard
-// puzzle burn the whole wall clock. 500 nodes is ~12x the most any
-// practice puzzle needs, and caps a hopeless search at a few seconds.
+// Work budgets (counts, never wall time — runs stay deterministic).
+// Probe trials for verifying one decimation snapshot: enough to catch a
+// poisoned snapshot and to pin extra cells on a sound one.
+const VERIFY_PROBE_TRIALS = 8000;
+// Only snapshots with at most this many unknown cells are probe-verified
+// at all: a larger residual cannot reach DFS size by probing (probing
+// pins ~100-200 cells), so verifying it only burns trials.
+const VERIFY_MAX_UNKNOWN = 1200;
+// The DFS is only attempted on a verified snapshot with at most this many
+// unknown cells; a larger residual needs far more nodes than the budget.
+const DFS_MAX_UNKNOWN = 800;
+// DFS nodes per top-level attempt; the puzzle-wide cap below bounds the
+// sum over all attempts.
+const SEARCH_NODES_PER_ATTEMPT = 4000;
+
+// Node budget per puzzle, shared by every search attempt (see reset()).
+// A solvable residual needs only tens of nodes; the cap only bounds
+// hopeless attempts, at ~1 ms/node worst case.
 function nodeLimitFor(width, height) {
-  return 500;
+  return 12000;
 }
 
 // Level-computation budget for the row constructor, scaled by size.
